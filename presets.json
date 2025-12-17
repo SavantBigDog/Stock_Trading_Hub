@@ -1,0 +1,46 @@
+{
+    "Default": {
+        "window": 100,
+        "sigma": 0.5,
+        "mult": 2.0,
+        "bias_method": "ema50",
+        "rsi_len": 14,
+        "rsi_bull": 55,
+        "rsi_bear": 45,
+        "vol_len": 20,
+        "vol_mult": 1.5
+    },
+    "Intraday 5m": {
+        "window": 70,
+        "sigma": 0.5,
+        "mult": 2.0,
+        "bias_method": "vwap",
+        "rsi_len": 14,
+        "rsi_bull": 55,
+        "rsi_bear": 45,
+        "vol_len": 20,
+        "vol_mult": 1.5
+    },
+    "Test Preset": {
+        "window": 50,
+        "sigma": 1.0,
+        "mult": 2.0,
+        "bias_method": "ema50",
+        "rsi_len": 14,
+        "rsi_bull": 55,
+        "rsi_bear": 45,
+        "vol_len": 20,
+        "vol_mult": 1.5
+    },
+    "15M": {
+        "window": "100",
+        "sigma": "0.6",
+        "mult": "1.9",
+        "bias_method": "vwap",
+        "rsi_len": "14",
+        "rsi_bull": "60",
+        "rsi_bear": "40",
+        "vol_len": "20",
+        "vol_mult": "1.4"
+    }
+}

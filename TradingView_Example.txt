@@ -1,0 +1,384 @@
+//@version=6
+// JDC ML-MA + Confirmations — v6 (Dyn TF Presets + Safe Kernel + Screener + %TP Exits)
+// Base ML-MA idea © LuxAlgo
+// Presets, robustness, screener & exits by Jim Cawley using ChatGPT 5.0
+//Last update 08/26/25
+
+indicator("JDC ML-MA + Confirms v6 (Dyn TF + Screener + %TP Exits)", "JDC ML-MA", overlay = true)
+
+//================== Inputs ==================
+windowIn   = input.int(100, "Window", minval = 1)
+forecast   = input.int(0,   "Forecast")
+sigmaIn    = input.float(0.5, "Sigma (Regularization)", step = 0.1, minval = 0.0)
+
+multIn = input.float(2.0, "Band Width (MAE × Mult)", minval = 0)
+src    = input.source(close, "Source")
+
+groupStyle = "Style"
+upCss   = input(color.new(#5b9cf6, 50), "Upper Extremity Fill", group = groupStyle)
+dnCss   = input(color.new(#e91e63, 50), "Lower Extremity Fill", group = groupStyle)
+bullCss = input(#22c55e, "MA Bull Color", inline = "ma", group = groupStyle)
+bearCss = input(#ef4444, "MA Bear Color", inline = "ma", group = groupStyle)
+
+groupC     = "Confirmations"
+useVWAPIn  = input.bool(true,  "Require VWAP/HTF Bias", group = groupC)
+useVolIn   = input.bool(true,  "Require Volume Burst (chart entries)", group = groupC)
+useRSIIn   = input.bool(true,  "Require RSI Filter", group = groupC)
+
+vLenIn     = input.int(20,     "Volume SMA Length", group = groupC, minval = 1)
+volMultIn  = input.float(1.5,  "Volume Multiplier (× SMA)", group = groupC, step = 0.1, minval = 0.1)
+rsiLen     = input.int(14,     "RSI Length", group = groupC, minval = 1)
+rsiBullIn  = input.int(55,     "RSI Bull Threshold", group = groupC, minval = 1, maxval = 99)
+rsiBearIn  = input.int(45,     "RSI Bear Threshold", group = groupC, minval = 1, maxval = 99)
+
+groupV     = "Visuals & Alerts"
+showBuyLbl = input.bool(true, "Show cyan BUY label (at lower band)", group = groupV)
+alertsOn   = input.bool(true, "Create Alerts (Confirmed Entries)", group = groupV)
+
+presetMode   = input.string("Auto", "Preset", options = ["Auto","Manual"])
+compatMode   = input.bool(false, "Compatibility: Match Original ML-MA", tooltip="Force raw inputs (no Auto scaling).", inline="comp")
+
+// ===== Exits: % Take Profits & trailing/stop =====
+groupX   = "Exits"
+useTPs   = input.bool(true,  "Use % Take Profits (TP1 & TP2)", group=groupX)
+tp1Pct   = input.float(1.0,  "TP1 %", group=groupX, minval=0.1, step=0.1)   // default 1%
+tp2Pct   = input.float(2.0,  "TP2 %", group=groupX, minval=0.1, step=0.1)   // default 2%
+useTrail = input.bool(true,  "Final Exit: trail under ML‑MA OR opposite Sell", group=groupX)
+useStop  = input.bool(true,  "Protective Stop: close < Lower Band", group=groupX)
+
+// ===== Screener inputs =====
+groupS = "Screener"
+tickersStr   = input.string("AAPL,MSFT,NVDA,AMD,GOOGL,META,TSLA,AVGO,ADBE,INTC", "Tickers (comma-separated)", group = groupS)
+screenerTF   = input.string("", "Screener timeframe (blank = chart TF)", group = groupS)
+showScreener = input.bool(true, "Show Screener Table (bottom-left)", group = groupS)
+maxSymbols   = input.int(20, "Max symbols (≤ 20)", minval=1, maxval=20, group = groupS)
+screenerMode = input.string("Safe (1‑line)", "Screener Mode", options=["Safe (1‑line)","Full (ML)"], group=groupS)
+
+// Screener row colors
+rowColorBuy   = input.color(color.new(color.lime, 85),       "Row color: 4/4 (Buy)",   group="Screener")
+rowColorNear  = input.color(color.new(color.orange, 88),     "Row color: 3/4 (Near)",  group="Screener")
+rowColorWatch = input.color(color.new(color.gray, 88),  "Row color: 2/4 (Watch)", group="Screener")
+
+
+//================== Utilities ==================
+clampf(x, lo, hi) => x < lo ? lo : x > hi ? hi : x
+
+minutesFromTF(_p, _m) =>
+    pU = str.upper(_p)
+    isNum = str.tonumber(pU)
+    int minutes = na
+    if not na(isNum)
+        minutes := int(isNum)
+    else if str.contains(pU, "H")
+        minutes := 60 * _m
+    else if str.contains(pU, "D")
+        minutes := 1440 * _m
+    else if str.contains(pU, "W")
+        minutes := 10080 * _m
+    else if str.contains(pU, "M")
+        minutes := 43200 * _m
+    else
+        minutes := 1440
+    minutes
+
+tfStr  = timeframe.period
+tfMult = timeframe.multiplier
+tfMin   = minutesFromTF(tfStr, tfMult)
+baseMin = 5.0
+scale   = math.max(tfMin / baseMin, 0.2)
+
+scalePow(val, p, lo, hi) =>
+    int(math.round(clampf(val * math.pow(scale, p), lo, hi)))
+scaleFloat(val, p, lo, hi) =>
+    clampf(val * math.pow(scale, p), lo, hi)
+
+//================== Working params ==================
+var int    winUse     = na
+var float  sigmaUse   = na
+var float  multUse    = na
+var int    vLenUse    = na
+var float  volMultUse = na
+var int    rsiBullUse = na
+var int    rsiBearUse = na
+var bool   useVWAPUse = false
+
+if compatMode
+    winUse     := windowIn
+    sigmaUse   := sigmaIn
+    multUse    := multIn
+    vLenUse    := vLenIn
+    volMultUse := volMultIn
+    rsiBullUse := rsiBullIn
+    rsiBearUse := rsiBearIn
+    useVWAPUse := useVWAPIn
+else if presetMode == "Manual"
+    winUse     := windowIn
+    sigmaUse   := sigmaIn
+    multUse    := multIn
+    vLenUse    := vLenIn
+    volMultUse := volMultIn
+    rsiBullUse := rsiBullIn
+    rsiBearUse := rsiBearIn
+    useVWAPUse := useVWAPIn
+else
+    winUse     := scalePow(80,   0.40, 30, 400)
+    sigmaUse   := scaleFloat(0.5, 0.15, 0.3, 1.5)
+    multUse    := scaleFloat(2.0, 0.10, 1.4, 3.2)
+    vLenUse    := scalePow(20,   0.15, 15, 50)
+    volMultUse := scaleFloat(1.5,-0.08, 1.1, 2.0)
+    adj        = math.min(3.0, 3.0 * math.pow(1.0/scale, 0.30))
+    rsiBullUse := int(clampf(55 + (scale < 1 ? adj : 0), 50, 60))
+    rsiBearUse := int(clampf(45 - (scale < 1 ? adj : 0), 40, 50))
+    useVWAPUse := true
+
+// Pine matrix limit (<=100k elems ⇒ winUse ≤ 316)
+MAX_ELEMS = 100000.0
+maxWin    = int(math.floor(math.sqrt(MAX_ELEMS)))
+winUse    := int(clampf(winUse, 10, maxWin))
+
+//================== Kernel utils ==================
+rbf(x1, x2, l) => math.exp(-math.pow(x1 - x2, 2) / (2.0 * math.pow(l, 2)))
+kernel_matrix(X1, X2, l) =>
+    km = matrix.new<float>(X1.size(), X2.size())
+    i = 0
+    for x1 in X1
+        j = 0
+        for x2 in X2
+            r = rbf(x1, x2, l)
+            km.set(i, j, r)
+            j += 1
+        i += 1
+    km
+
+//================== Kernel rebuild ==================
+var array<float> K_row = na
+var int   lastWin   = na
+var int   lastFc    = na
+var float lastSigma = na
+
+needRebuild = barstate.isfirst or (winUse != lastWin) or (forecast != lastFc) or (sigmaUse != lastSigma)
+if needRebuild
+    identity = matrix.new<int>(winUse, winUse, 0)
+    for i = 0 to winUse - 1
+        for j = 0 to winUse - 1
+            identity.set(i, j, i == j ? 1 : 0)
+    xtrain = array.new<int>(0)
+    for i = 0 to winUse - 1
+        array.push(xtrain, i)
+    xtest  = array.new<int>(0)
+    for i = 0 to winUse + forecast - 1
+        array.push(xtest, i)
+
+    s       = identity.mult(sigmaUse * sigmaUse)
+    Ktrain  = kernel_matrix(xtrain, xtrain, winUse).sum(s)
+    K_inv   = Ktrain.pinv()
+    K_star  = kernel_matrix(xtrain, xtest, winUse)
+    K_row   := K_star.transpose().mult(K_inv).row(winUse + forecast - 1)
+
+    lastWin   := winUse
+    lastFc    := forecast
+    lastSigma := sigmaUse
+
+//================== ML-MA for chart symbol ==================
+var os = 0
+
+mean = ta.sma(src, winUse)
+float out = na
+if bar_index > winUse and not na(K_row)
+    dotprod = 0.0
+    for i = 0 to winUse - 1
+        dotprod += K_row.get(i) * (src[winUse - 1 - i] - mean)
+    out := dotprod + mean
+
+mae   = ta.sma(math.abs(src - out), winUse) * multUse
+upper = out + mae
+lower = out - mae
+
+os := close > upper and out > nz(out[1]) ? 1 :
+      close < lower and out < nz(out[1]) ? 0 :
+      os
+
+// Bias: intraday -> VWAP, daily+ -> EMA-50
+isIntraday = timeframe.isintraday
+ema50D = ta.ema(close, 50)
+vwapBiasBull = isIntraday ? (close > ta.vwap) : (close > ema50D)
+vwapBiasBear = isIntraday ? (close < ta.vwap) : (close < ema50D)
+
+// Confirms
+flipUp   = (os == 1) and (nz(os[1]) == 0)
+flipDown = (os == 0) and (nz(os[1]) == 1)
+volOK    = not useVolIn or (volume > volMultUse * ta.sma(volume, vLenUse))
+rsi      = ta.rsi(close, rsiLen)
+rsiBull  = not useRSIIn or (rsi > rsiBullUse)
+rsiBear  = not useRSIIn or (rsi < rsiBearUse)
+vwapOKbull = not useVWAPUse or vwapBiasBull
+vwapOKbear = not useVWAPUse or vwapBiasBear
+
+haveOut    = not na(out)
+enterLong  = haveOut and flipUp   and vwapOKbull and volOK and rsiBull
+enterShort = haveOut and flipDown and vwapOKbear and volOK and rsiBear
+
+//================== %TP & Exit Logic ==================
+var bool  inLong     = false
+var bool  didTP1     = false
+var bool  didTP2     = false
+var float entryPrice = na
+
+// On entry: start tracking this trade
+if enterLong
+    inLong     := true
+    didTP1     := false
+    didTP2     := false
+    entryPrice := close   // entry basis at signal bar close
+
+// Dynamic TP levels from entry (only when in a trade)
+tp1Level = inLong ? entryPrice * (1 + tp1Pct/100.0) : na
+tp2Level = inLong ? entryPrice * (1 + tp2Pct/100.0) : na
+
+// Hit conditions (label once per trade)
+tp1Hit = useTPs and inLong and not didTP1 and close >= tp1Level
+tp2Hit = useTPs and inLong and not didTP2 and close >= tp2Level
+
+// Trail / Opposite / Stop exits
+trailHit = inLong and useTrail and (close < out)       // trail below ML‑MA
+oppHit   = inLong and useTrail and enterShort          // opposite flip
+stopHit  = inLong and useStop  and (close < lower)     // protective stop below lower band
+
+// Advance the trade state machine
+if tp1Hit
+    didTP1 := true   // print once and keep running
+
+if tp2Hit
+    didTP2 := true   // print once and keep running until a final exit
+
+// Any final exit -> flat
+if trailHit or oppHit or stopHit
+    inLong     := false
+    didTP1     := false
+    didTP2     := false
+    entryPrice := na
+
+//================== Plots ==================
+plot_out  = plot(out, "ML-MA", color = os == 1 ? bullCss : bearCss, linewidth = 2)
+plot(os != nz(os[1]) ? out : na, "Flip Marker", color = os == 1 ? bullCss : bearCss, linewidth = 3, style = plot.style_circles)
+plot_upper = plot(upper, "Upper", color = na)
+plot_lower = plot(lower, "Lower", color = na)
+fill(plot_upper, plot_out,  out + mae, out,  upCss, color.new(chart.bg_color, 100))
+fill(plot_out,  plot_lower, out,       out - mae, color.new(chart.bg_color, 100), dnCss)
+
+// Cyan BUY label on lower band
+if showBuyLbl and enterLong
+    label.new(bar_index, lower * 0.999, "Buy", style = label.style_label_up, color = #00FFFF, textcolor = #000000, size = size.small)
+
+// %TP labels (print once)
+tpYOffsetATR = input.float(0.15, "Exit label offset (× ATR)", minval=0.0, step=0.05, group="Exits")
+
+// then use this for y and keep yloc.price
+off = ta.atr(14) * tpYOffsetATR
+
+if tp1Hit
+    label.new(bar_index, high + off, "TP1 +" + str.tostring(tp1Pct) + "%", yloc = yloc.price, style = label.style_label_down, color = color.new(color.lime, 0), textcolor = color.black, size = size.small)
+
+if tp2Hit
+    label.new(bar_index, high + off, "TP2 +" + str.tostring(tp2Pct) + "%", yloc = yloc.price, style = label.style_label_down, color = color.new(#00FFFF, 0), textcolor = color.black, size = size.small)
+
+if trailHit
+    label.new(bar_index, high + off, "Trailing Stop", yloc = yloc.price, style = label.style_label_down, color = color.new(color.orange, 0), textcolor = color.black, size = size.small)
+
+if oppHit
+    label.new(bar_index, high + off, "Opposite Signal Exit", yloc = yloc.price, style = label.style_label_down, color = color.new(color.red, 0), textcolor = color.white, size = size.small)
+
+if stopHit
+    label.new(bar_index, high + off, "Stop Loss", yloc = yloc.price, style = label.style_label_down, color = color.new(color.maroon, 0), textcolor = color.white, size = size.small)
+
+//================== Alerts ==================
+// Entries
+alertcondition(alertsOn and enterLong,  title="ML-MA Long (Confirmed)",  message="ML-MA Bull Flip Confirmed: Bias+Vol+RSI")
+alertcondition(alertsOn and enterShort, title="ML-MA Short (Confirmed)", message="ML-MA Bear Flip Confirmed: Bias+Vol+RSI")
+// Take‑profits & exits (const messages by Pine requirement)
+alertcondition(tp1Hit,   title="ML‑MA TP1 reached",              message="TP1 reached")
+alertcondition(tp2Hit,   title="ML‑MA TP2 reached",              message="TP2 reached")
+alertcondition(trailHit, title="ML‑MA Exit (Trail < ML‑MA)",     message="Trailing exit: Close < ML‑MA")
+alertcondition(oppHit,   title="ML‑MA Exit (Opposite Flip)",     message="Exit due to opposite Sell flip")
+alertcondition(stopHit,  title="ML‑MA Exit (Stop < Lower Band)", message="Protective stop: Close < Lower Band")
+
+//================== Screener (bottom-left) ==================
+f_str_trim(s) =>
+    cleaned = str.replace_all(s, " ", "")
+    cleaned
+
+symsRaw   = str.split(f_str_trim(tickersStr), ",")
+rowCount  = math.min(array.size(symsRaw), maxSymbols)
+sTF       = screenerTF == "" ? timeframe.period : screenerTF
+
+// Full (ML) screener expression packaged as a helper (returns a tuple)
+// Includes Breakout+Slope, Bias (VWAP/EMA50), RSI, Volume, and final Buy flag.
+f_screenExpr_full() =>
+    c = close
+    v = volume
+
+    // ML-MA re-compute in symbol context using current kernel weights
+    meanS  = ta.sma(c, winUse)
+    float outS = na
+    if bar_index > winUse and not na(K_row)
+        d = 0.0
+        for j = 0 to winUse - 1
+            d += K_row.get(j) * (c[winUse - 1 - j] - meanS)
+        outS := d + meanS
+
+    maeS   = ta.sma(math.abs(c - outS), winUse) * multUse
+    upperS = outS + maeS
+
+    // Components
+    breakOK = (c > upperS) and (outS > outS[1])
+    biasOK  = timeframe.isintraday ? (c > ta.vwap) : (c > ta.ema(c, 50))
+    biasOK  := not useVWAPUse or biasOK
+    rsiOK   = not useRSIIn or (ta.rsi(c, rsiLen) > rsiBullUse)
+    volOKS  = not useVolIn  or (v > volMultUse * ta.sma(v, vLenUse))
+
+    buySig  = breakOK and biasOK and rsiOK and volOKS
+    [breakOK, biasOK, rsiOK, volOKS, buySig]
+
+
+// Safe (1‑line) proxy — entire expression on one line
+f_screenExpr_safe() =>
+    (timeframe.isintraday ? (close > ta.vwap) : (close > ta.ema(close, 50))) and (not useRSIIn or (ta.rsi(close, rsiLen) > rsiBullUse))
+
+// === Expanded Screener Table with Row Colors ===
+// Columns: Symbol | Break | Bias | RSI | Vol | Buy
+var table t = na
+if barstate.isfirst
+    t := table.new(position.bottom_left, 6, rowCount + 1, bgcolor=color.new(color.black, 0), frame_width=1)
+
+// Header
+if showScreener
+    table.cell(t, 0, 0, "Symbol",  text_color=color.white, bgcolor=color.new(color.gray, 40))
+    table.cell(t, 1, 0, "Break",   text_color=color.white, bgcolor=color.new(color.gray, 40))
+    table.cell(t, 2, 0, "Bias",    text_color=color.white, bgcolor=color.new(color.gray, 40))
+    table.cell(t, 3, 0, "RSI",     text_color=color.white, bgcolor=color.new(color.gray, 40))
+    table.cell(t, 4, 0, "Vol",     text_color=color.white, bgcolor=color.new(color.gray, 40))
+    table.cell(t, 5, 0, "Buy?",    text_color=color.white, bgcolor=color.new(color.gray, 40))
+
+    for i = 0 to rowCount - 1
+        sym = array.get(symsRaw, i)
+
+        // IMPORTANT: keep this call on ONE line to avoid parser issues
+        [breakOK, biasOK, rsiOK, volOKS, buySig] = request.security(sym, sTF, f_screenExpr_full())
+
+        // Score how many checks are true (0..4)
+        score = (breakOK ? 1 : 0) + (biasOK ? 1 : 0) + (rsiOK ? 1 : 0) + (volOKS ? 1 : 0)
+
+        // Choose row background color
+        rowBg =
+             score == 4 ? rowColorBuy  :
+             score == 3 ? rowColorNear :
+             score == 2 ? rowColorWatch :
+             color.new(color.black, 0)
+
+        // Fill cells
+        table.cell(t, 0, i+1, sym,                      text_color=color.white, bgcolor=rowBg)
+        table.cell(t, 1, i+1, breakOK ? "✅" : "–",     text_color = breakOK ? color.lime : color.gray, bgcolor=rowBg)
+        table.cell(t, 2, i+1, biasOK  ? "✅" : "–",     text_color = biasOK  ? color.lime : color.gray, bgcolor=rowBg)
+        table.cell(t, 3, i+1, rsiOK   ? "✅" : "–",     text_color = rsiOK   ? color.lime : color.gray, bgcolor=rowBg)
+        table.cell(t, 4, i+1, volOKS  ? "✅" : "–",     text_color = volOKS  ? color.lime : color.gray, bgcolor=rowBg)
+        table.cell(t, 5, i+1, buySig  ? "✅" : "",      text_color = buySig  ? color.lime : color.gray, bgcolor=rowBg)
